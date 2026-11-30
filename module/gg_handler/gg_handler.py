@@ -122,24 +122,29 @@ class GGHandler:
 
     def _wait_game_loaded(self):
         """
-        GG 启用前置闸：确认「游戏已经启动完成」，而不是还在启动/登录过程中。
+        GG 启用前置闸：确认「游戏已经启动完成且停在主界面」，再启用 GG。
 
-        绝不能走 ui_get_current_page()：它的 ui_additional() 里有一条
-        `appear_then_click(LOGIN_CHECK)`（module/ui/ui.py:559），也就是说前置闸
-        自己会把标题画面点掉、替游戏把登录走完，然后紧接着拉起 GG。于是形成
-        「ALAS 帮游戏启动 → 立刻 GG → GG 把刚登录的客户端压到后台 20~40 秒 →
-        日服客户端回来又掉回标题 → 倍率丢失 → 重试」的死循环（2026-11-06
-        01:50~01:53 实例 D 连开三次 GG，每次都发生在游戏正在启动的时候）。
-        所以这里只观察、不点击，看到登录页直接拒绝，交给调度走 Restart 重新登录。
+        必须停在 page_main：GG 的倍率补丁要在游戏完整加载后写进内存才生效。
+        在宿舍 / 指挥喵 / 演习 / 每日等子页面注入，往往只是 GG 面板操作成功、
+        倍率实际无效，任务照常卡死或战败（2026-11-24~11-30 实例 D 多条日志显示
+        大量 GG 是在 page_dorm / page_meowfficer / page_exercise / page_daily 放行的）。
+        所以稳定在非主界面时，先 ui_goto_main() 回到主界面再重新计时。
 
-        判定标准：同一个游戏内页面连续稳定 GG_GATE_SETTLE_SECONDS 秒。单独一帧
-        匹配到 page_main 就放行是不够的——从登录画面刚点进来的那一瞬间也会匹配。
+        绝不能走 ui_get_current_page() 来替游戏点登录：它的 ui_additional() 里有一条
+        `appear_then_click(LOGIN_CHECK)`（module/ui/ui.py:559），会在标题画面把登录
+        点掉，然后紧接着拉起 GG，形成「ALAS 帮游戏登录 → 立刻 GG → 客户端被压后台
+        掉回标题 → 倍率丢失」的死循环（2026-11-06 01:50~01:53 实例 D 连开三次）。
+        因此这里只在已确认处于游戏内页面（非登录页）后，才允许 ui_goto_main()。
+
+        判定标准：page_main 连续稳定 GG_GATE_SETTLE_SECONDS 秒。单独一帧匹配到
+        page_main 就放行不够——从子页面点回主界面的那一瞬间也会匹配。
 
         待机画面（日服 60 秒无操作会进）仍然要点回主界面，否则永远等不到稳定页面；
         但点完要重新计时，不能把「待机 → 主界面」当成启动完成。
         """
         from module.exception import GGNotReadyError
         from module.handler.assets import LOGIN_CHECK
+        from module.ui.page import page_main
 
         ui = self._ui()
         logger.info('Waiting for the game to finish loading before enabling GG')
@@ -185,14 +190,24 @@ class GGHandler:
                 continue
 
             if time() - settled_since >= GG_GATE_SETTLE_SECONDS:
-                logger.info(f'Game is in {page.name} and has been stable for '
-                            f'{GG_GATE_SETTLE_SECONDS}s, continue to enable GG')
-                return
+                if page.name == page_main.name:
+                    logger.info(f'Game is in {page.name} and has been stable for '
+                                f'{GG_GATE_SETTLE_SECONDS}s, continue to enable GG')
+                    return
+                # 非主界面：倍率补丁写不进完整加载的游戏内存，必须先回主界面
+                logger.info(f'Game is in {page.name}, goto main page before enabling GG')
+                settled_page = None
+                settled_since = None
+                try:
+                    ui.ui_goto_main()
+                except Exception as e:
+                    logger.warning(f'Failed to goto main before GG enable: {e}')
+                continue
             # 观察窗口内的节流等待，不是状态循环里的点击等待
             ui.device.sleep(0.5)
 
-        logger.critical(f'Game did not settle within {GG_GATE_TIMEOUT}s, '
-                        'refuse to enable GG')
+        logger.critical(f'Game did not settle in {page_main.name} within '
+                        f'{GG_GATE_TIMEOUT}s, refuse to enable GG')
         raise GGNotReadyError('Game not loaded before GG enable')
 
     def _verify_after_enable(self):
